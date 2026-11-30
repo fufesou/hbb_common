@@ -18,10 +18,8 @@ use std::{
 mod legacy;
 #[cfg(any(target_os = "linux", test))]
 mod linux;
-mod service_settings;
 #[cfg(target_os = "linux")]
 use linux::load_or_migrate;
-use service_settings::install_config;
 
 #[derive(Default, Deserialize, Serialize)]
 pub struct RootPin {
@@ -177,6 +175,22 @@ pub fn discard_user_copy() -> ResultType<()> {
 pub fn install_daemon_config(read_settings: impl FnOnce() -> ResultType<String>) -> ResultType<()> {
     let (file, legacy) = root_paths()?;
     install_config(&file, &legacy, read_settings)
+}
+
+fn install_config(
+    file: &Path,
+    legacy: &Path,
+    read_settings: impl FnOnce() -> ResultType<String>,
+) -> ResultType<()> {
+    load_or_migrate(file, legacy, None)?;
+    let settings = read_settings()?;
+    if settings.is_empty() {
+        return Ok(());
+    }
+    let mut settings: toml::Table =
+        toml::from_str(&settings).map_err(|_| anyhow!("Invalid user configuration"))?;
+    settings.remove("unlock_pin");
+    store_path(legacy.to_path_buf(), toml::Value::Table(settings))
 }
 
 #[cfg(test)]
