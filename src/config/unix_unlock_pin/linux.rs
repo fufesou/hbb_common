@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn snapshot_dir(legacy: &Path) -> ResultType<Option<PathBuf>> {
+pub(super) fn snapshot_dir(legacy: &Path) -> ResultType<Option<PathBuf>> {
     let dir = legacy.with_extension("toml.pin-migration");
     let meta = match dir.symlink_metadata() {
         Ok(meta) => meta,
