@@ -50,7 +50,8 @@ pub(super) fn clear(path: &Path, stored: Config2) -> ResultType<()> {
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
             Err(err) => return Err(err.into()),
         };
-        ensure!(file.metadata()?.is_file(), "Expected a regular config file");
+        let metadata = file.metadata()?;
+        ensure!(metadata.is_file(), "Expected a regular config file");
         let mut contents = String::new();
         file.read_to_string(&mut contents)?;
         let snapshot: LegacyPin =
@@ -59,12 +60,33 @@ pub(super) fn clear(path: &Path, stored: Config2) -> ResultType<()> {
             let span = pin.span();
             let mut empty = b"''".to_vec();
             empty.resize(span.len(), b' ');
+            // Config imports use this timestamp to decide whether the settings are newer.
+            let modified = metadata.modified()?;
             file.write_all_at(&empty, span.start as u64)?;
+            file.set_modified(modified)?;
         }
         // Config writers publish by rename. If a newer file replaced this inode,
         // clear its PIN too without writing back any of the older settings.
         if file.metadata()?.nlink() != 0 {
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, time::SystemTime};
+
+    #[test]
+    fn clearing_the_pin_preserves_the_settings_import_timestamp() -> ResultType<()> {
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::write(&path, "unlock_pin = 'old-pin'\n")?;
+        File::open(&path)?.set_modified(SystemTime::UNIX_EPOCH)?;
+        clear(&path, super::super::read_legacy(&path)?)?;
+        let modified = fs::metadata(&path)?.modified()?;
+        fs::remove_file(path)?;
+        assert_eq!(modified, SystemTime::UNIX_EPOCH);
+        Ok(())
     }
 }
