@@ -15,6 +15,10 @@ use std::{
 };
 
 mod legacy;
+#[cfg(any(target_os = "linux", test))]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::prepare_linux_service_config;
 
 #[derive(Default, Deserialize, Serialize)]
 pub struct RootPin {
