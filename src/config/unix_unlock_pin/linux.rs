@@ -1,84 +1,164 @@
-use super::{legacy, load_or_migrate, read_legacy};
-use crate::{anyhow::ensure, ResultType};
-use std::{fs, io::ErrorKind, os::unix::fs::MetadataExt, path::Path};
+use super::{decode_legacy_pin, read_legacy, store_path, try_load_path, Config, RootPin};
+use crate::{
+    anyhow::ensure, config::CONFIG_STORE_LOG_INTERVAL,
+    password_security::decrypt_str_with_public_key, ResultType,
+};
+use std::{
+    fs,
+    io::ErrorKind,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
 
-#[cfg(target_os = "linux")]
-pub fn prepare_linux_service_config() -> ResultType<()> {
-    use super::{root_paths, Config2, CONFIG2};
-
-    let (file, legacy) = root_paths()?;
-    if file.try_exists()? && !legacy.with_extension("toml.pending").try_exists()? {
-        return Ok(());
-    }
-    let mut current = CONFIG2.write().unwrap();
-    apply_service_settings(&file, &legacy)?;
-    // Startup may already have read stop-service and the other options.
-    *current = Config2::load().without_unlock_pin();
-    Ok(())
-}
-
-fn apply_service_settings(file: &Path, legacy_path: &Path) -> ResultType<()> {
-    load_or_migrate(file, legacy_path)?;
-    let pending = legacy_path.with_extension("toml.pending");
-    let meta = match pending.symlink_metadata() {
+fn snapshot_dir(legacy: &Path) -> ResultType<Option<PathBuf>> {
+    let dir = legacy.with_extension("toml.pin-migration");
+    let meta = match dir.symlink_metadata() {
         Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     };
     ensure!(
-        meta.is_file() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 == 0,
-        "Unsafe pending service settings: {}",
-        pending.display()
+        meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
+        "Unsafe PIN migration directory: {}",
+        dir.display()
     );
-    read_legacy(&pending)?;
-    match fs::rename(&pending, legacy_path) {
-        Ok(()) => {}
-        // The switch can also install the settings once the PIN file exists.
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
+    Ok(Some(dir))
+}
+
+fn saved_file(dir: &Path, name: &str) -> ResultType<PathBuf> {
+    let path = dir.join(name);
+    let meta = path.symlink_metadata()?;
+    ensure!(
+        meta.is_file() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 == 0,
+        "Unsafe PIN migration file: {}",
+        path.display()
+    );
+    Ok(path)
+}
+
+fn migration_pin(legacy: &Path, live_pin: &str) -> ResultType<String> {
+    // The switch publishes its snapshot before touching the live file read by the caller.
+    let Some(dir) = snapshot_dir(legacy)? else {
+        return decode_legacy_pin(live_pin);
+    };
+    let saved = read_legacy(&saved_file(&dir, "settings.toml")?)?.unlock_pin;
+    decode_legacy_pin(&saved).or_else(|error| {
+        let identity: Config = try_load_path(saved_file(&dir, "identity.toml")?)?;
+        decrypt_str_with_public_key(&saved, &identity.key_pair.1).ok_or(error)
+    })
+}
+
+fn migrate_pin(file: &Path, legacy: &Path, live_pin: &str) -> ResultType<RootPin> {
+    let pin = migration_pin(legacy, live_pin);
+    // A root import or PIN reset may have completed and removed the snapshot during the read.
+    if file.try_exists()? {
+        return try_load_path(file.to_owned());
     }
-    legacy::clear(legacy_path, read_legacy(legacy_path)?)
+    let pin = RootPin::from_pin(&pin?)?;
+    let temp = file.with_extension(uuid::Uuid::new_v4().to_string());
+    store_path(temp.clone(), &pin)?;
+    // Publish the complete file only if an administrator has not set a PIN in the meantime.
+    let published = fs::hard_link(&temp, file);
+    fs::remove_file(temp)?;
+    match published {
+        Ok(()) => Ok(pin),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => try_load_path(file.to_owned()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub(super) fn load_or_migrate(file: &Path, legacy: &Path) -> ResultType<RootPin> {
+    let pin = if file.try_exists()? {
+        try_load_path(file.to_owned())?
+    } else {
+        let stored = read_legacy(legacy)?;
+        let pin = migrate_pin(file, legacy, &stored.unlock_pin)?;
+        super::legacy::clear(legacy, stored)?;
+        pin
+    };
+    discard_snapshot(legacy);
+    Ok(pin)
+}
+
+fn remove_snapshot(legacy: &Path) -> ResultType<()> {
+    let Some(dir) = snapshot_dir(legacy)? else {
+        return Ok(());
+    };
+    for result in [
+        fs::remove_file(dir.join("identity.toml")),
+        fs::remove_file(dir.join("settings.toml")),
+        fs::remove_dir(&dir),
+    ] {
+        if let Err(err) = result {
+            if err.kind() != ErrorKind::NotFound {
+                return Err(err.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn discard_snapshot(legacy: &Path) {
+    if let Err(err) = remove_snapshot(legacy) {
+        crate::throttled_log!(
+            CONFIG_STORE_LOG_INTERVAL,
+            warn,
+            "Could not remove the PIN migration snapshot: {err}"
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{store_path, unix_unlock_pin::RootPin, Config2};
+    use crate::config::Config2;
+    use sodiumoxide::{base64, crypto::secretbox};
+    use std::os::unix::fs::DirBuilderExt;
 
     #[test]
-    fn first_start_preserves_the_root_pin_and_applies_the_requested_settings() {
+    fn migration_preserves_the_original_pin_and_a_later_admin_import() {
         let dir = std::env::temp_dir().join(format!("rd-linux-pin-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let file = dir.join("Client_unlock_pin.toml");
         let legacy = dir.join("Client2.toml");
-        let pending = legacy.with_extension("toml.pending");
+        let snapshot = legacy.with_extension("toml.pin-migration");
+        fs::DirBuilder::new().mode(0o700).create(&snapshot).unwrap();
+        let key = secretbox::gen_key();
+        let sealed = secretbox::seal(
+            b"original-pin",
+            &secretbox::Nonce([0; secretbox::NONCEBYTES]),
+            &key,
+        );
+        let identity = Config {
+            key_pair: (vec![1; 64], key.0.to_vec()),
+            ..Default::default()
+        };
+        store_path(snapshot.join("identity.toml"), identity).unwrap();
         let old = Config2 {
-            unlock_pin: RootPin::from_pin("old-root-pin").unwrap().unlock_pin,
+            unlock_pin: format!("00{}", base64::encode(&sealed, base64::Variant::Original)),
+            ..Default::default()
+        };
+        store_path(snapshot.join("settings.toml"), old).unwrap();
+        let user = Config2 {
+            unlock_pin: "user-pin".into(),
             options: [("stop-service".into(), "Y".into())].into(),
             ..Default::default()
         };
-        store_path(legacy.clone(), &old).unwrap();
-        let incoming = Config2 {
-            unlock_pin: "user-pin".into(),
-            serial: 9,
+        store_path(legacy.clone(), user).unwrap();
+        let pin = load_or_migrate(&file, &legacy).unwrap();
+        assert!(pin.matches("original-pin").unwrap());
+        assert!(!pin.matches("user-pin").unwrap());
+        assert!(!snapshot.exists());
+        let imported = Config2 {
+            rendezvous_server: "new.example".into(),
             ..Default::default()
         };
-        store_path(pending.clone(), incoming).unwrap();
-
-        assert!(apply_service_settings(&legacy.join("pin"), &legacy).is_err());
-        assert_eq!(read_legacy(&legacy).unwrap(), old);
-        assert!(pending.is_file());
-        apply_service_settings(&file, &legacy).unwrap();
-
+        store_path(legacy.clone(), &imported).unwrap();
         assert!(load_or_migrate(&file, &legacy)
             .unwrap()
-            .matches("old-root-pin")
+            .matches("original-pin")
             .unwrap());
-        let settings = read_legacy(&legacy).unwrap();
-        assert_eq!(settings.serial, 9);
-        assert!(!settings.options.contains_key("stop-service"));
-        assert!(settings.unlock_pin.is_empty());
-        assert!(!pending.exists());
+        assert_eq!(read_legacy(&legacy).unwrap(), imported);
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -18,7 +18,7 @@ mod legacy;
 #[cfg(any(target_os = "linux", test))]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::prepare_linux_service_config;
+use linux::load_or_migrate;
 
 #[derive(Default, Deserialize, Serialize)]
 pub struct RootPin {
@@ -66,8 +66,11 @@ impl RootPin {
     }
 
     pub fn set(pin: &str) -> ResultType<()> {
-        let (file, _) = root_paths()?;
-        store_path(file, Self::from_pin(pin)?)
+        let (file, _legacy) = root_paths()?;
+        store_path(file, Self::from_pin(pin)?)?;
+        #[cfg(target_os = "linux")]
+        linux::discard_snapshot(&_legacy);
+        Ok(())
     }
 }
 
@@ -113,18 +116,22 @@ fn read_legacy(path: &Path) -> ResultType<Config2> {
     try_load_path(path.to_path_buf())
 }
 
+fn decode_legacy_pin(stored: &str) -> ResultType<String> {
+    let (pin, decoded, legacy_plain) = decrypt_str_or_original(stored, PASSWORD_ENC_VERSION);
+    ensure!(
+        stored.is_empty() || decoded || legacy_plain,
+        "Could not migrate the legacy root unlock PIN"
+    );
+    Ok(pin)
+}
+
+#[cfg(not(target_os = "linux"))]
 fn load_or_migrate(file: &Path, legacy: &Path) -> ResultType<RootPin> {
     if file.try_exists()? {
         return try_load_path(file.to_path_buf());
     }
     let stored = read_legacy(legacy)?;
-    let (pin, decoded, legacy_plain) =
-        decrypt_str_or_original(&stored.unlock_pin, PASSWORD_ENC_VERSION);
-    ensure!(
-        stored.unlock_pin.is_empty() || decoded || legacy_plain,
-        "Could not migrate the legacy root unlock PIN"
-    );
-    let value = RootPin::from_pin(&pin)?;
+    let value = RootPin::from_pin(&decode_legacy_pin(&stored.unlock_pin)?)?;
     // An empty authority file also marks migration complete after removal or a fresh install.
     store_path(file.to_path_buf(), &value)?;
     legacy::clear(legacy, stored)?;
