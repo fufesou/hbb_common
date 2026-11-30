@@ -245,7 +245,7 @@ pub fn symmetric_crypt(data: &[u8], encrypt: bool) -> Result<Vec<u8>, ()> {
     }
 }
 
-#[cfg(any(target_os = "linux", all(test, unix)))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn decrypt_str_with_public_key(stored: &str, public_key: &[u8]) -> Option<String> {
     let payload = base64::decode(
         stored.strip_prefix("00")?.as_bytes(),

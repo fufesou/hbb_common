@@ -4,6 +4,7 @@ use super::{
 };
 use crate::{
     anyhow::{anyhow, ensure},
+    password_security::decrypt_str_with_public_key,
     ResultType,
 };
 use serde_derive::{Deserialize, Serialize};
@@ -58,11 +59,32 @@ impl RootPin {
     }
 
     pub fn load() -> ResultType<Self> {
+        Self::load_for_config_import(None)
+    }
+
+    pub fn load_for_config_import(primary: Option<&Config>) -> ResultType<Self> {
         let (file, legacy) = root_paths()?;
         let mut current = CONFIG2.write().unwrap();
-        let pin = load_or_migrate(&file, &legacy)?;
+        let pin = load_or_migrate(&file, &legacy, primary)?;
         current.unlock_pin.clear();
         Ok(pin)
+    }
+
+    fn check_replacement_key(&self, current: &[u8], incoming: &[u8]) -> ResultType<()> {
+        ensure!(
+            current == incoming || decrypt_str_with_public_key(&self.unlock_pin, current).is_none(),
+            "The root unlock PIN uses the current device key. Retry when the machine ID is available. If the error persists, set the PIN again before importing."
+        );
+        Ok(())
+    }
+
+    fn for_import(self, primary: Option<&Config>) -> ResultType<Self> {
+        if let Some(primary) = primary.filter(|_| self.configured()) {
+            if let Some((_, current)) = Config::get_existing_key_pair() {
+                self.check_replacement_key(&current, &primary.key_pair.1)?;
+            }
+        }
+        Ok(self)
     }
 
     pub fn set(pin: &str) -> ResultType<()> {
@@ -126,12 +148,12 @@ fn decode_legacy_pin(stored: &str) -> ResultType<String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn load_or_migrate(file: &Path, legacy: &Path) -> ResultType<RootPin> {
+fn load_or_migrate(file: &Path, legacy: &Path, primary: Option<&Config>) -> ResultType<RootPin> {
     if file.try_exists()? {
-        return try_load_path(file.to_path_buf());
+        return try_load_path::<RootPin>(file.to_owned())?.for_import(primary);
     }
     let stored = read_legacy(legacy)?;
-    let value = RootPin::from_pin(&decode_legacy_pin(&stored.unlock_pin)?)?;
+    let value = RootPin::from_pin(&decode_legacy_pin(&stored.unlock_pin)?)?.for_import(primary)?;
     // An empty authority file also marks migration complete after removal or a fresh install.
     store_path(file.to_path_buf(), &value)?;
     legacy::clear(legacy, stored)?;
@@ -162,7 +184,7 @@ fn install_config(
     legacy: &Path,
     read_settings: impl FnOnce() -> ResultType<String>,
 ) -> ResultType<()> {
-    load_or_migrate(file, legacy)?;
+    load_or_migrate(file, legacy, None)?;
     let settings = read_settings()?;
     if settings.is_empty() {
         return Ok(());
@@ -214,7 +236,9 @@ mod tests {
         let legacy = dir.join("root-config.toml");
         let import = |settings: &str| install_config(&authority, &legacy, || Ok(settings.into()));
         import("unlock_pin = 'user-pin'\nserial = 7\n[options]\nserver = 'custom'\n").unwrap();
-        assert!(!load_or_migrate(&authority, &legacy).unwrap().configured());
+        assert!(!load_or_migrate(&authority, &legacy, None)
+            .unwrap()
+            .configured());
         let imported = read_legacy(&legacy).unwrap();
         assert!(imported.unlock_pin.is_empty());
         assert_eq!(imported.serial, 7);
@@ -223,7 +247,7 @@ mod tests {
         fs::remove_file(&authority).unwrap();
         fs::write(&legacy, "unlock_pin = 'old-root'\n").unwrap();
         import("serial = 8\n").unwrap();
-        assert!(load_or_migrate(&authority, &legacy)
+        assert!(load_or_migrate(&authority, &legacy, None)
             .unwrap()
             .matches("old-root")
             .unwrap());
@@ -246,7 +270,7 @@ mod tests {
             ..Default::default()
         };
         store_path(user, fixture).unwrap();
-        assert!(load_or_migrate(&authority, &legacy)
+        assert!(load_or_migrate(&authority, &legacy, None)
             .unwrap()
             .unlock_pin
             .is_empty());
@@ -259,7 +283,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(load_or_migrate(&authority, &legacy)
+        assert!(load_or_migrate(&authority, &legacy, None)
             .unwrap()
             .matches("old-root")
             .unwrap());
@@ -267,7 +291,7 @@ mod tests {
         let mut stale = read_legacy(&legacy).unwrap();
         stale.unlock_pin = "stale".into();
         store_path(legacy.clone(), stale).unwrap();
-        assert!(load_or_migrate(&authority, &legacy)
+        assert!(load_or_migrate(&authority, &legacy, None)
             .unwrap()
             .matches("old-root")
             .unwrap());
