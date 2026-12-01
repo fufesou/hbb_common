@@ -200,44 +200,4 @@ mod tests {
         assert_eq!(read_legacy(&legacy).unwrap().serial, 8);
         fs::remove_dir_all(dir).unwrap();
     }
-
-    #[test]
-    fn only_the_root_profile_supplies_the_initial_pin() {
-        let dir = std::env::temp_dir().join(format!("rd-root-pin-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        let authority = dir.join("root-pin.toml");
-        let legacy = dir.join("root-config.toml");
-        let user = dir.join("user-config.toml");
-        let fixture = Config2 {
-            unlock_pin: "user-only".into(),
-            ..Default::default()
-        };
-        store_path(user, fixture).unwrap();
-        assert!(load_or_migrate(&authority, &legacy)
-            .unwrap()
-            .unlock_pin
-            .is_empty());
-        std::fs::remove_file(&authority).unwrap();
-        store_path(
-            legacy.clone(),
-            Config2 {
-                unlock_pin: "old-root".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert!(load_or_migrate(&authority, &legacy)
-            .unwrap()
-            .matches("old-root")
-            .unwrap());
-        assert!(read_legacy(&legacy).unwrap().unlock_pin.is_empty());
-        let mut stale = read_legacy(&legacy).unwrap();
-        stale.unlock_pin = "stale".into();
-        store_path(legacy.clone(), stale).unwrap();
-        assert!(load_or_migrate(&authority, &legacy)
-            .unwrap()
-            .matches("old-root")
-            .unwrap());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
 }

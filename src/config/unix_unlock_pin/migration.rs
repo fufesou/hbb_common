@@ -83,8 +83,10 @@ mod tests {
         store_path(legacy.clone(), original).unwrap();
         let pin = load_or_migrate(&file, &legacy).unwrap();
         assert!(pin.matches("original-pin").unwrap());
+        assert!(read_legacy(&legacy).unwrap().unlock_pin.is_empty());
         let imported = Config2 {
             rendezvous_server: "new.example".into(),
+            unlock_pin: "stale-pin".into(),
             ..Default::default()
         };
         store_path(legacy.clone(), &imported).unwrap();
