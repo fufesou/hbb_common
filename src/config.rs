@@ -246,10 +246,6 @@ pub struct Config2 {
     #[serde(default, deserialize_with = "deserialize_i32")]
     serial: i32,
     #[serde(default, deserialize_with = "deserialize_string")]
-    #[cfg_attr(
-        any(target_os = "linux", target_os = "macos"),
-        serde(skip_serializing_if = "String::is_empty")
-    )]
     unlock_pin: String,
     // Imported by clients that support legacy trusted-device compatibility.
     #[serde(
@@ -3385,7 +3381,7 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn unlock_pin_is_excluded_from_unix_sync_snapshots() {
+    fn unix_sync_snapshots_clear_the_unlock_pin() {
         let original = Config2 {
             unlock_pin: "fixture-pin".into(),
             nat_type: 3,
@@ -3394,6 +3390,7 @@ mod tests {
         let snapshot = original.clone().without_unlock_pin();
         assert_eq!(snapshot.nat_type, original.nat_type);
         assert!(snapshot.unlock_pin.is_empty());
+        assert_eq!(serde_json::to_value(&snapshot).unwrap()["unlock_pin"], "");
         assert_eq!(original.unlock_pin, "fixture-pin");
     }
 
