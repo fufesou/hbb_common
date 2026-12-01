@@ -29,18 +29,14 @@ impl RootPin {
     }
 
     fn from_pin(pin: &str) -> ResultType<Self> {
-        if pin.is_empty() {
-            return Ok(Self::default());
-        }
-        let encrypted = encrypt_str_or_original(pin, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN);
-        let (plain, decoded, _) = decrypt_str_or_original(&encrypted, PASSWORD_ENC_VERSION);
+        let stored = Self {
+            unlock_pin: encrypt_str_or_original(pin, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN),
+        };
         ensure!(
-            decoded && plain == pin,
+            pin.is_empty() || matches!(stored.matches(pin), Ok(true)),
             "Could not encode the root unlock PIN"
         );
-        Ok(Self {
-            unlock_pin: encrypted,
-        })
+        Ok(stored)
     }
 
     pub fn matches(&self, candidate: &str) -> ResultType<bool> {
