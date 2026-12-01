@@ -1,4 +1,6 @@
-use super::{decode_legacy_pin, read_legacy, store_path, try_load_path, RootPin};
+use super::{
+    decrypt_str_or_original, read_legacy, store_path, try_load_path, RootPin, PASSWORD_ENC_VERSION,
+};
 use crate::ResultType;
 use std::{fs, io::ErrorKind, path::Path};
 
@@ -6,7 +8,13 @@ fn migrate_pin(file: &Path, legacy_pin: &str) -> ResultType<RootPin> {
     if file.try_exists()? {
         return try_load_path(file.to_owned());
     }
-    let pin = RootPin::from_pin(&decode_legacy_pin(legacy_pin)?)?;
+    let (value, decoded, legacy_plain) = decrypt_str_or_original(legacy_pin, PASSWORD_ENC_VERSION);
+    let pin = if decoded || legacy_plain {
+        RootPin::from_pin(&value)?
+    } else {
+        // Keep an unreadable PIN locked while allowing ordinary settings imports.
+        RootPin { unlock_pin: value }
+    };
     let temp = file.with_extension(uuid::Uuid::new_v4().to_string());
     store_path(temp.clone(), &pin)?;
     // Publish the complete file only if an administrator has not set a PIN in the meantime.
@@ -32,24 +40,34 @@ pub(super) fn load_or_migrate(file: &Path, legacy: &Path) -> ResultType<RootPin>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config2;
+    use crate::config::{unix_unlock_pin::install_config, Config2};
     use sodiumoxide::{base64, crypto::secretbox};
 
     #[test]
-    fn pin_encrypted_with_a_replaced_key_stays_locked() {
+    fn settings_import_keeps_an_unreadable_legacy_pin_locked() -> ResultType<()> {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir)?;
+        let file = dir.join("root-pin.toml");
+        let legacy = dir.join("settings.toml");
         let encrypted = secretbox::seal(
             b"test-pin",
             &secretbox::Nonce([0; secretbox::NONCEBYTES]),
             &secretbox::gen_key(),
         );
-        let pin = RootPin {
-            unlock_pin: format!(
-                "00{}",
-                base64::encode(&encrypted, base64::Variant::Original)
-            ),
-        };
+        let stored = format!(
+            "00{}",
+            base64::encode(&encrypted, base64::Variant::Original)
+        );
+        fs::write(&legacy, format!("unlock_pin = '{stored}'"))?;
+
+        install_config(&file, &legacy, || Ok("serial = 7".into()))?;
+        assert_eq!(read_legacy(&legacy)?.serial, 7);
+        let pin = load_or_migrate(&file, &legacy)?;
+        assert_eq!(pin.unlock_pin, stored);
         assert!(pin.configured());
         assert!(pin.matches("test-pin").is_err());
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

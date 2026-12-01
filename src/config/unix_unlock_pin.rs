@@ -107,15 +107,6 @@ fn read_legacy(path: &Path) -> ResultType<Config2> {
     try_load_path(path.to_path_buf())
 }
 
-fn decode_legacy_pin(stored: &str) -> ResultType<String> {
-    let (pin, decoded, legacy_plain) = decrypt_str_or_original(stored, PASSWORD_ENC_VERSION);
-    ensure!(
-        stored.is_empty() || decoded || legacy_plain,
-        "Could not migrate the legacy root unlock PIN"
-    );
-    Ok(pin)
-}
-
 pub fn discard_user_copy() -> ResultType<()> {
     ensure!(
         unsafe { libc::geteuid() } != 0,
