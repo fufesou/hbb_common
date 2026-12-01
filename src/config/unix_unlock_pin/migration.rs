@@ -65,7 +65,7 @@ mod tests {
 
     #[test]
     fn migration_preserves_the_original_pin_and_a_later_admin_import() {
-        let dir = std::env::temp_dir().join(format!("rd-linux-pin-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rd-unix-pin-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let file = dir.join("Client_unlock_pin.toml");
         let legacy = dir.join("Client2.toml");

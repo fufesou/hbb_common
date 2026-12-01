@@ -16,10 +16,8 @@ use std::{
 };
 
 mod legacy;
-#[cfg(any(target_os = "linux", test))]
-mod linux;
-#[cfg(target_os = "linux")]
-use linux::load_or_migrate;
+mod migration;
+use migration::load_or_migrate;
 
 #[derive(Default, Deserialize, Serialize)]
 pub struct RootPin {
@@ -142,19 +140,6 @@ fn decode_legacy_pin(stored: &str) -> ResultType<String> {
         "Could not migrate the legacy root unlock PIN"
     );
     Ok(pin)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn load_or_migrate(file: &Path, legacy: &Path, primary: Option<&Config>) -> ResultType<RootPin> {
-    if file.try_exists()? {
-        return try_load_path::<RootPin>(file.to_owned())?.for_import(primary);
-    }
-    let stored = read_legacy(legacy)?;
-    let value = RootPin::from_pin(&decode_legacy_pin(&stored.unlock_pin)?)?.for_import(primary)?;
-    // An empty authority file also marks migration complete after removal or a fresh install.
-    store_path(file.to_path_buf(), &value)?;
-    legacy::clear(legacy, stored)?;
-    Ok(value)
 }
 
 pub fn discard_user_copy() -> ResultType<()> {
