@@ -88,11 +88,8 @@ impl RootPin {
     }
 
     pub fn set(pin: &str) -> ResultType<()> {
-        let (file, _legacy) = root_paths()?;
-        store_path(file, Self::from_pin(pin)?)?;
-        #[cfg(target_os = "linux")]
-        linux::discard_snapshot(&_legacy);
-        Ok(())
+        let (file, _) = root_paths()?;
+        store_path(file, Self::from_pin(pin)?)
     }
 }
 
