@@ -245,17 +245,6 @@ pub fn symmetric_crypt(data: &[u8], encrypt: bool) -> Result<Vec<u8>, ()> {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn decrypt_str_with_public_key(stored: &str, public_key: &[u8]) -> Option<String> {
-    let payload = base64::decode(
-        stored.strip_prefix("00")?.as_bytes(),
-        base64::Variant::Original,
-    )
-    .ok()?;
-    let key = secretbox::Key::from_slice(public_key)?;
-    String::from_utf8(open_secretbox_payload(&payload, &key).ok()?).ok()
-}
-
 fn open_secretbox_payload(data: &[u8], key: &secretbox::Key) -> Result<Vec<u8>, ()> {
     if data.first() == Some(&FORMAT_V1)
         && data.len() >= 1 + secretbox::NONCEBYTES + secretbox::MACBYTES
