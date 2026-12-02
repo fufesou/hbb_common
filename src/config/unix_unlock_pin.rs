@@ -107,6 +107,22 @@ fn read_legacy(path: &Path) -> ResultType<Config2> {
     try_load_path(path.to_path_buf())
 }
 
+/// Passing `None` reloads the PIN saved by the user server.
+#[cfg(target_os = "macos")]
+pub fn sync_user_pin(change: Option<&str>) -> ResultType<()> {
+    let mut current = CONFIG2.write().unwrap();
+    let path = Config2::file();
+    let mut stored = read_legacy(&path)?;
+    if let Some(pin) = change {
+        ensure!(!Config::is_disable_unlock_pin(), "Unlock PIN is disabled");
+        stored.unlock_pin =
+            super::keep_encrypted_storage_if_plaintext_unchanged(pin, &stored.unlock_pin);
+        store_path(path, &stored)?;
+    }
+    current.unlock_pin = decrypt_str_or_original(&stored.unlock_pin, PASSWORD_ENC_VERSION).0;
+    Ok(())
+}
+
 pub fn discard_user_copy() -> ResultType<()> {
     ensure!(
         unsafe { libc::geteuid() } != 0,
