@@ -553,6 +553,8 @@ impl Config2 {
 
     fn try_store_with_pin(&self, pin: Option<&str>) -> crate::ResultType<()> {
         let path = Self::file();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let _file_lock = Self::lock_directory(&path)?;
         let mut config = self.clone();
         let mut stored: Self = if pin.is_none() && !self.unlock_pin.is_empty() {
             // A writer with a cached PIN cannot recover a damaged profile's current PIN.
@@ -591,6 +593,27 @@ impl Config2 {
             stored.unlock_pin
         };
         store_path(path, &config)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn lock_directory(path: &Path) -> crate::ResultType<fs::File> {
+        use std::os::fd::AsRawFd;
+
+        let dir = path
+            .parent()
+            .ok_or_else(|| anyhow!("Missing settings directory"))?;
+        fs::create_dir_all(dir)?;
+        // confy replaces the TOML by rename. Its directory stays the same across writers.
+        let file = fs::File::open(dir)?;
+        loop {
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                return Ok(file);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err.into());
+            }
+        }
     }
 
     pub fn get_trusted_devices_v2() -> crate::ResultType<String> {
@@ -632,7 +655,10 @@ impl Config2 {
     pub fn sync_trusted_devices(&self) -> crate::ResultType<()> {
         self.trusted_devices_v2()?;
         let mut current = CONFIG2.write().unwrap();
-        let mut stored: Self = try_load_path(Self::file())?;
+        let path = Self::file();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let _file_lock = Self::lock_directory(&path)?;
+        let mut stored: Self = try_load_path(path.clone())?;
         if stored.trusted_devices != self.trusted_devices
             || stored.trusted_devices_v2 != self.trusted_devices_v2
         {
@@ -640,7 +666,7 @@ impl Config2 {
             stored
                 .trusted_devices_v2
                 .clone_from(&self.trusted_devices_v2);
-            store_path(Self::file(), &stored)?;
+            store_path(path, &stored)?;
         }
         current.trusted_devices = stored.trusted_devices;
         current.trusted_devices_v2 = stored.trusted_devices_v2;
@@ -1881,6 +1907,8 @@ impl Config {
         anyhow::ensure!(!Self::is_disable_unlock_pin(), "Unlock PIN is disabled");
         let mut config = CONFIG2.write().unwrap();
         let path = Config2::file();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let _file_lock = Config2::lock_directory(&path)?;
         let mut stored: Config2 = try_load_path(path.clone())?;
         let encoded = keep_encrypted_storage_if_plaintext_unchanged(pin, &stored.unlock_pin);
         if !pin.is_empty() {
